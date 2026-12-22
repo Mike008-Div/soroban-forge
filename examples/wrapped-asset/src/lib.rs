@@ -13,9 +13,22 @@
 #![no_std]
 
 use soroban_sdk::{
-    contract, contractimpl, contracttype, symbol_short, token, token::TokenInterface, Address, Env,
-    MuxedAddress, String,
+    contract, contracterror, contractevent, contractimpl, contracttype, panic_with_error, token,
+    token::TokenInterface, Address, Env, MuxedAddress, String,
 };
+
+#[contracterror]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub enum Error {
+    AmountMustNotBeNegative = 1,
+    ExpirationLedgerIsInThePast = 2,
+    InsufficientAllowance = 3,
+    AlreadyInitialized = 4,
+    AmountMustBePositive = 5,
+    InsufficientWrapperBalance = 6,
+}
+
 
 pub const DAY_IN_LEDGERS: u32 = 17_280;
 pub const BALANCE_TTL: u32 = 30 * DAY_IN_LEDGERS;
@@ -30,6 +43,38 @@ fn extend_instance(env: &Env) {
     env.storage()
         .instance()
         .extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL);
+}
+
+/// Emitted when an allowance is set.
+#[contractevent(topics = ["approve"], data_format = "vec")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Approve {
+    #[topic]
+    pub from: Address,
+    #[topic]
+    pub spender: Address,
+    pub amount: i128,
+    pub expiration_ledger: u32,
+}
+
+/// Emitted when wrapper balance moves between two addresses.
+#[contractevent(topics = ["transfer"], data_format = "single-value")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Transfer {
+    #[topic]
+    pub from: Address,
+    #[topic]
+    pub to: Address,
+    pub amount: i128,
+}
+
+/// Emitted when wrapper balance is burned through the SEP-41 interface.
+#[contractevent(topics = ["burn"], data_format = "single-value")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Burn {
+    #[topic]
+    pub from: Address,
+    pub amount: i128,
 }
 
 #[contracttype]
@@ -103,10 +148,10 @@ fn write_allowance(
     expiration_ledger: u32,
 ) {
     if amount < 0 {
-        panic!("amount must not be negative");
+        panic_with_error!(&env, Error::AmountMustNotBeNegative);
     }
     if amount > 0 && expiration_ledger < env.ledger().sequence() {
-        panic!("expiration_ledger is in the past");
+        panic_with_error!(&env, Error::ExpirationLedgerIsInThePast);
     }
     let key = DataKey::Allowance(AllowanceKey {
         from: from.clone(),
@@ -130,7 +175,7 @@ fn write_allowance(
 fn spend_allowance(env: &Env, from: &Address, spender: &Address, amount: i128) {
     let allowance = read_allowance(env, from, spender);
     if allowance.amount < amount {
-        panic!("insufficient allowance");
+        panic_with_error!(&env, Error::InsufficientAllowance);
     }
     if amount > 0 {
         write_allowance(
@@ -156,7 +201,7 @@ impl WrappedAssetContract {
     /// Initialize the wrapper for a given underlying SEP-41 token.
     pub fn initialize(env: Env, underlying: Address) {
         if env.storage().instance().has(&DataKey::Underlying) {
-            panic!("already initialized");
+            panic_with_error!(&env, Error::AlreadyInitialized);
         }
         env.storage()
             .instance()
@@ -172,7 +217,7 @@ impl WrappedAssetContract {
         extend_instance(&env);
 
         if amount <= 0 {
-            panic!("amount must be positive");
+            panic_with_error!(&env, Error::AmountMustBePositive);
         }
 
         let underlying: Address = env.storage().instance().get(&DataKey::Underlying).unwrap();
@@ -198,12 +243,12 @@ impl WrappedAssetContract {
         extend_instance(&env);
 
         if amount <= 0 {
-            panic!("amount must be positive");
+            panic_with_error!(&env, Error::AmountMustBePositive);
         }
 
         let balance = read_balance(&env, &from);
         if balance < amount {
-            panic!("insufficient wrapper balance");
+            panic_with_error!(&env, Error::InsufficientWrapperBalance);
         }
         write_balance(&env, &from, balance - amount);
 
@@ -241,10 +286,13 @@ impl TokenInterface for WrappedAssetContract {
         from.require_auth();
         extend_instance(&env);
         write_allowance(&env, &from, &spender, amount, expiration_ledger);
-        env.events().publish(
-            (symbol_short!("approve"), from, spender),
-            (amount, expiration_ledger),
-        );
+        Approve {
+            from,
+            spender,
+            amount,
+            expiration_ledger,
+        }
+        .publish(&env);
     }
 
     fn balance(env: Env, id: Address) -> i128 {
@@ -255,73 +303,71 @@ impl TokenInterface for WrappedAssetContract {
         from.require_auth();
         extend_instance(&env);
         if amount < 0 {
-            panic!("amount must not be negative");
+            panic_with_error!(&env, Error::AmountMustNotBeNegative);
         }
         let to = to.address();
         let from_bal = read_balance(&env, &from);
         if from_bal < amount {
-            panic!("insufficient wrapper balance");
+            panic_with_error!(&env, Error::InsufficientWrapperBalance);
         }
         write_balance(&env, &from, from_bal - amount);
         let to_bal = read_balance(&env, &to);
         write_balance(&env, &to, to_bal + amount);
-        env.events()
-            .publish((symbol_short!("transfer"), from, to), amount);
+        Transfer { from, to, amount }.publish(&env);
     }
 
     fn transfer_from(env: Env, spender: Address, from: Address, to: Address, amount: i128) {
         spender.require_auth();
         extend_instance(&env);
         if amount < 0 {
-            panic!("amount must not be negative");
+            panic_with_error!(&env, Error::AmountMustNotBeNegative);
         }
         spend_allowance(&env, &from, &spender, amount);
         let from_bal = read_balance(&env, &from);
         if from_bal < amount {
-            panic!("insufficient wrapper balance");
+            panic_with_error!(&env, Error::InsufficientWrapperBalance);
         }
         write_balance(&env, &from, from_bal - amount);
         let to_bal = read_balance(&env, &to);
         write_balance(&env, &to, to_bal + amount);
-        env.events()
-            .publish((symbol_short!("transfer"), from, to), amount);
+        Transfer { from, to, amount }.publish(&env);
     }
 
     fn burn(env: Env, from: Address, amount: i128) {
         from.require_auth();
         extend_instance(&env);
         if amount < 0 {
-            panic!("amount must not be negative");
+            panic_with_error!(&env, Error::AmountMustNotBeNegative);
         }
         let from_bal = read_balance(&env, &from);
         if from_bal < amount {
-            panic!("insufficient wrapper balance");
+            panic_with_error!(&env, Error::InsufficientWrapperBalance);
         }
         write_balance(&env, &from, from_bal - amount);
         let total_supply: i128 = env.storage().instance().get(&DataKey::TotalSupply).unwrap();
         env.storage()
             .instance()
             .set(&DataKey::TotalSupply, &(total_supply - amount));
-        env.events().publish((symbol_short!("burn"), from), amount);
+        Burn { from, amount }.publish(&env);
     }
 
     fn burn_from(env: Env, spender: Address, from: Address, amount: i128) {
         spender.require_auth();
         extend_instance(&env);
         if amount < 0 {
-            panic!("amount must not be negative");
+            panic_with_error!(&env, Error::AmountMustNotBeNegative);
         }
         spend_allowance(&env, &from, &spender, amount);
         let from_bal = read_balance(&env, &from);
         if from_bal < amount {
-            panic!("insufficient wrapper balance");
+            panic_with_error!(&env, Error::InsufficientWrapperBalance);
         }
         write_balance(&env, &from, from_bal - amount);
         let total_supply: i128 = env.storage().instance().get(&DataKey::TotalSupply).unwrap();
         env.storage()
             .instance()
             .set(&DataKey::TotalSupply, &(total_supply - amount));
-        env.events().publish((symbol_short!("burn"), from), amount);
+        Burn { from, amount }.publish(&env);
     }
 
     fn decimals(env: Env) -> u32 {
@@ -330,11 +376,13 @@ impl TokenInterface for WrappedAssetContract {
     }
 
     fn name(env: Env) -> String {
-        String::from_str(&env, "Wrapped Asset")
+        let underlying: Address = env.storage().instance().get(&DataKey::Underlying).unwrap();
+        token::Client::new(&env, &underlying).name()
     }
 
     fn symbol(env: Env) -> String {
-        String::from_str(&env, "WRAP")
+        let underlying: Address = env.storage().instance().get(&DataKey::Underlying).unwrap();
+        token::Client::new(&env, &underlying).symbol()
     }
 }
 

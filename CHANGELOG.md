@@ -5,6 +5,22 @@ All notable changes to Soroban Forge will be documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
+### Changed
+
+- `token` template: events are `#[contractevent]` structs with unchanged topics
+  and data, so they appear in the contract spec (#775)
+- `cross-contract` template: both contracts publish `#[contractevent]` structs;
+  the two static topics are now `Symbol`s instead of strings (#776)
+- `amm` and `allowlist-token` templates ship a `Cargo.lock` (#777, #778)
+### Fixed
+
+- `flash-loan` template: the pool now extends its instance TTL on construction
+  and on every `deposit`, `withdraw` and `flash_loan` call, and stores each
+  depositor's LP shares in a persistent entry that is renewed on write and on
+  hot-path reads, using named 29-day threshold / 30-day extension constants.
+  Previously nothing called `extend_ttl`, so the pool, its share total and
+  every LP position archived once the default TTL elapsed and every call that
+  read them failed until an out-of-band restore (#724)
 - Fix `deploy` and `invoke` rejecting soroban-forge-only identities as `--source`; the key is now passed to stellar-cli via `STELLAR_ACCOUNT`, never argv (#614)
 ### Added
 

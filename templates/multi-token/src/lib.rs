@@ -4,7 +4,7 @@
 #![no_std]
 
 use soroban_sdk::{
-    contract, contracterror, contractimpl, contracttype, panic_with_error, symbol_short, Address,
+    contract, contracterror, contractevent, contractimpl, contracttype, panic_with_error, Address,
     Env, String, Vec,
 };
 
@@ -23,6 +23,8 @@ pub enum Error {
     NegativeAmount = 1,
     InsufficientBalance = 2,
     MismatchedLengths = 3,
+    /// `accept_admin` or `cancel_admin_proposal` called with no proposal pending.
+    NoPendingAdmin = 4,
 }
 
 #[contracttype]
@@ -36,6 +38,7 @@ pub struct BalanceKey {
 #[derive(Clone)]
 pub enum DataKey {
     Admin,
+    PendingAdmin,
     Name,
     Symbol,
     Balance(BalanceKey),
@@ -85,6 +88,104 @@ fn require_same_length(env: &Env, len_a: u32, len_b: u32) {
     }
 }
 
+/// Emitted when the admin proposes a successor.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdminProposed {
+    #[topic]
+    pub admin: Address,
+    pub new_admin: Address,
+}
+
+/// Emitted when the pending admin accepts and becomes admin.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdminAccepted {
+    #[topic]
+    pub old_admin: Address,
+    pub new_admin: Address,
+}
+
+/// Emitted when the admin cancels a pending proposal.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdminProposalCancelled {
+    #[topic]
+    pub admin: Address,
+    pub pending: Address,
+}
+
+/// Emitted on a single mint. Topics: ("mint", admin, to, id); data: amount.
+#[contractevent(topics = ["mint"], data_format = "single-value")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Mint {
+    #[topic]
+    pub admin: Address,
+    #[topic]
+    pub to: Address,
+    #[topic]
+    pub id: u32,
+    pub amount: i128,
+}
+
+/// Emitted on a batch mint. Topics: ("mintbatch", admin, to); data: [ids, amounts].
+#[contractevent(topics = ["mintbatch"], data_format = "vec")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MintBatch {
+    #[topic]
+    pub admin: Address,
+    #[topic]
+    pub to: Address,
+    pub ids: Vec<u32>,
+    pub amounts: Vec<i128>,
+}
+
+/// Emitted on a single transfer. Topics: ("transfer", from, to, id); data: amount.
+#[contractevent(topics = ["transfer"], data_format = "single-value")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Transfer {
+    #[topic]
+    pub from: Address,
+    #[topic]
+    pub to: Address,
+    #[topic]
+    pub id: u32,
+    pub amount: i128,
+}
+
+/// Emitted on a batch transfer. Topics: ("xferbatch", from, to); data: [ids, amounts].
+#[contractevent(topics = ["xferbatch"], data_format = "vec")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TransferBatch {
+    #[topic]
+    pub from: Address,
+    #[topic]
+    pub to: Address,
+    pub ids: Vec<u32>,
+    pub amounts: Vec<i128>,
+}
+
+/// Emitted on a single burn. Topics: ("burn", from, id); data: amount.
+#[contractevent(topics = ["burn"], data_format = "single-value")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Burn {
+    #[topic]
+    pub from: Address,
+    #[topic]
+    pub id: u32,
+    pub amount: i128,
+}
+
+/// Emitted on a batch burn. Topics: ("burnbatch", from); data: [ids, amounts].
+#[contractevent(topics = ["burnbatch"], data_format = "vec")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BurnBatch {
+    #[topic]
+    pub from: Address,
+    pub ids: Vec<u32>,
+    pub amounts: Vec<i128>,
+}
+
 #[contract]
 pub struct MultiTokenContract;
 
@@ -99,6 +200,54 @@ impl MultiTokenContract {
 
     pub fn admin(env: Env) -> Address {
         env.storage().instance().get(&DataKey::Admin).unwrap()
+    }
+
+    /// Return the pending admin, if a handover has been proposed.
+    pub fn pending_admin(env: Env) -> Option<Address> {
+        env.storage().instance().get(&DataKey::PendingAdmin)
+    }
+
+    /// Step one of a handover: the current admin nominates `new_admin`.
+    pub fn propose_admin(env: Env, new_admin: Address) {
+        let admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
+        admin.require_auth();
+        env.storage()
+            .instance()
+            .set(&DataKey::PendingAdmin, &new_admin);
+        AdminProposed { admin, new_admin }.publish(&env);
+    }
+
+    /// Step two: the pending admin accepts and becomes the admin.
+    pub fn accept_admin(env: Env) -> Result<(), Error> {
+        let pending: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingAdmin)
+            .ok_or(Error::NoPendingAdmin)?;
+        pending.require_auth();
+        let old_admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
+        env.storage().instance().set(&DataKey::Admin, &pending);
+        env.storage().instance().remove(&DataKey::PendingAdmin);
+        AdminAccepted {
+            old_admin,
+            new_admin: pending,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// The current admin withdraws a pending proposal.
+    pub fn cancel_admin_proposal(env: Env) -> Result<(), Error> {
+        let admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
+        admin.require_auth();
+        let pending: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingAdmin)
+            .ok_or(Error::NoPendingAdmin)?;
+        env.storage().instance().remove(&DataKey::PendingAdmin);
+        AdminProposalCancelled { admin, pending }.publish(&env);
+        Ok(())
     }
 
     pub fn name(env: Env) -> String {
@@ -128,7 +277,7 @@ impl MultiTokenContract {
         admin.require_auth();
         extend_instance(&env);
         receive_balance(&env, &to, id, amount);
-        env.events().publish((symbol_short!("mint"), admin, to, id), amount);
+        Mint { admin, to, id, amount }.publish(&env);
     }
 
     pub fn mint_batch(env: Env, to: Address, ids: Vec<u32>, amounts: Vec<i128>) {
@@ -142,7 +291,7 @@ impl MultiTokenContract {
             check_nonnegative(&env, amount);
             receive_balance(&env, &to, id, amount);
         }
-        env.events().publish((symbol_short!("mintbatch"), admin, to), (ids, amounts));
+        MintBatch { admin, to, ids, amounts }.publish(&env);
     }
 
     pub fn transfer(env: Env, from: Address, to: Address, id: u32, amount: i128) {
@@ -151,7 +300,7 @@ impl MultiTokenContract {
         check_nonnegative(&env, amount);
         spend_balance(&env, &from, id, amount);
         receive_balance(&env, &to, id, amount);
-        env.events().publish((symbol_short!("transfer"), from, to, id), amount);
+        Transfer { from, to, id, amount }.publish(&env);
     }
 
     pub fn transfer_batch(env: Env, from: Address, to: Address, ids: Vec<u32>, amounts: Vec<i128>) {
@@ -165,7 +314,7 @@ impl MultiTokenContract {
             spend_balance(&env, &from, id, amount);
             receive_balance(&env, &to, id, amount);
         }
-        env.events().publish((symbol_short!("xferbatch"), from, to), (ids, amounts));
+        TransferBatch { from, to, ids, amounts }.publish(&env);
     }
 
     pub fn burn(env: Env, from: Address, id: u32, amount: i128) {
@@ -173,7 +322,7 @@ impl MultiTokenContract {
         extend_instance(&env);
         check_nonnegative(&env, amount);
         spend_balance(&env, &from, id, amount);
-        env.events().publish((symbol_short!("burn"), from, id), amount);
+        Burn { from, id, amount }.publish(&env);
     }
 
     pub fn burn_batch(env: Env, from: Address, ids: Vec<u32>, amounts: Vec<i128>) {
@@ -186,7 +335,7 @@ impl MultiTokenContract {
             check_nonnegative(&env, amount);
             spend_balance(&env, &from, id, amount);
         }
-        env.events().publish((symbol_short!("burnbatch"), from), (ids, amounts));
+        BurnBatch { from, ids, amounts }.publish(&env);
     }
 }
 

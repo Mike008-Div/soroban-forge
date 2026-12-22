@@ -32,7 +32,8 @@
 #![no_std]
 
 use soroban_sdk::{
-    contract, contractimpl, contracttype, symbol_short, Address, Bytes, BytesN, Env, Vec,
+    contract, contracterror, contractevent, contractimpl, contracttype, panic_with_error,
+    symbol_short, xdr::ToXdr, Address, Bytes, BytesN, Env, Vec,
 };
 
 pub const DAY_IN_LEDGERS: u32 = 17_280;
@@ -41,9 +42,59 @@ pub const INSTANCE_TTL_THRESHOLD: u32 = INSTANCE_TTL - DAY_IN_LEDGERS;
 pub const PERSISTENT_TTL: u32 = 30 * DAY_IN_LEDGERS;
 pub const PERSISTENT_TTL_THRESHOLD: u32 = PERSISTENT_TTL - DAY_IN_LEDGERS;
 
+#[contracterror]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub enum Error {
+    AlreadyInitialized = 1,
+    RevealDeadlineMustBeAfterCommitDeadline = 2,
+    CommitPhaseHasEnded = 3,
+    AlreadyEntered = 4,
+    DuplicateCommitment = 5,
+    NotInRevealPhase = 6,
+    NoEntryToReveal = 7,
+    AlreadyRevealed = 8,
+    NonceDoesNotMatchCommitment = 9,
+    RevealPhaseHasNotEnded = 10,
+    WinnerAlreadyDrawn = 11,
+    NoValidReveals = 12,
+    WinnerNotDrawnYet = 13,
+    /// `accept_admin` or `cancel_admin_proposal` was called with no handover pending.
+    NoPendingAdmin = 14,
+}
+
+
+/// Emitted when the current admin proposes a new admin.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdminProposed {
+    #[topic]
+    pub admin: Address,
+    pub pending: Address,
+}
+
+/// Emitted when the pending admin accepts and becomes the admin.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdminAccepted {
+    #[topic]
+    pub old_admin: Address,
+    pub new_admin: Address,
+}
+
+/// Emitted when the current admin cancels a pending handover.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdminProposalCancelled {
+    #[topic]
+    pub admin: Address,
+    pub pending: Address,
+}
+
 #[contracttype]
 pub enum DataKey {
     Admin,
+    PendingAdmin,
     CommitDeadline,
     RevealDeadline,
     Entrants,
@@ -70,12 +121,12 @@ impl LotteryContract {
     /// admin, move the deadlines and wipe the entrants or a drawn winner.
     pub fn initialize(env: Env, admin: Address, commit_deadline: u64, reveal_deadline: u64) {
         if env.storage().instance().has(&DataKey::Admin) {
-            panic!("already initialized");
+            panic_with_error!(&env, Error::AlreadyInitialized);
         }
         admin.require_auth();
 
         if reveal_deadline <= commit_deadline {
-            panic!("reveal deadline must be after commit deadline");
+            panic_with_error!(&env, Error::RevealDeadlineMustBeAfterCommitDeadline);
         }
 
         env.storage().instance().set(&DataKey::Admin, &admin);
@@ -89,6 +140,70 @@ impl LotteryContract {
             .instance()
             .set(&DataKey::Entrants, &Vec::<Address>::new(&env));
         env.storage().instance().set(&DataKey::Drawn, &false);
+    }
+
+    /// Propose `new_admin` as the next admin. Current admin only.
+    ///
+    /// Nothing changes until `new_admin` calls `accept_admin`. Calling this
+    /// again replaces any earlier pending proposal.
+    pub fn propose_admin(env: Env, new_admin: Address) {
+        let admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
+        admin.require_auth();
+        env.storage()
+            .instance()
+            .set(&DataKey::PendingAdmin, &new_admin);
+        AdminProposed {
+            admin,
+            pending: new_admin,
+        }
+        .publish(&env);
+    }
+
+    /// Accept a pending admin handover. Pending admin only.
+    ///
+    /// Fails with `NoPendingAdmin` if no handover is pending. Only the
+    /// proposed address can satisfy the auth check, so any other caller is
+    /// rejected.
+    pub fn accept_admin(env: Env) -> Result<(), Error> {
+        let pending: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingAdmin)
+            .ok_or(Error::NoPendingAdmin)?;
+        pending.require_auth();
+        let old_admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
+        env.storage().instance().set(&DataKey::Admin, &pending);
+        env.storage().instance().remove(&DataKey::PendingAdmin);
+        AdminAccepted {
+            old_admin,
+            new_admin: pending,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Cancel a pending admin handover. Current admin only.
+    pub fn cancel_admin_proposal(env: Env) -> Result<(), Error> {
+        let admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
+        admin.require_auth();
+        let pending: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingAdmin)
+            .ok_or(Error::NoPendingAdmin)?;
+        env.storage().instance().remove(&DataKey::PendingAdmin);
+        AdminProposalCancelled { admin, pending }.publish(&env);
+        Ok(())
+    }
+
+    /// Return the current admin.
+    pub fn admin(env: Env) -> Address {
+        env.storage().instance().get(&DataKey::Admin).unwrap()
+    }
+
+    /// Return the pending admin, if a handover is in progress.
+    pub fn pending_admin(env: Env) -> Option<Address> {
+        env.storage().instance().get(&DataKey::PendingAdmin)
     }
 
     /// Compute the commitment for an entrant and nonce: `sha256(entrant_xdr || nonce)`.
@@ -117,17 +232,17 @@ impl LotteryContract {
             .get(&DataKey::CommitDeadline)
             .unwrap();
         if now >= commit_deadline {
-            panic!("commit phase has ended");
+            panic_with_error!(&env, Error::CommitPhaseHasEnded);
         }
 
         let key = DataKey::Commitment(entrant.clone());
         if env.storage().instance().has(&key) {
-            panic!("already entered");
+            panic_with_error!(&env, Error::AlreadyEntered);
         }
 
         let comm_used_key = DataKey::CommitmentUsed(commitment.clone());
         if env.storage().instance().has(&comm_used_key) {
-            panic!("duplicate commitment");
+            panic_with_error!(&env, Error::DuplicateCommitment);
         }
         env.storage().instance().set(&comm_used_key, &true);
         env.storage().instance().set(&key, &commitment);
@@ -162,27 +277,27 @@ impl LotteryContract {
             .get(&DataKey::RevealDeadline)
             .unwrap();
         if now < commit_deadline || now >= reveal_deadline {
-            panic!("not in reveal phase");
+            panic_with_error!(&env, Error::NotInRevealPhase);
         }
 
         let commitment: BytesN<32> = env
             .storage()
             .instance()
             .get(&DataKey::Commitment(entrant.clone()))
-            .unwrap_or_else(|| panic!("no entry to reveal"));
+            .unwrap_or_else(|| panic_with_error!(&env, Error::NoEntryToReveal));
 
         let revealed_key = DataKey::Revealed(entrant.clone());
         if env.storage().instance().has(&revealed_key) {
-            panic!("already revealed");
+            panic_with_error!(&env, Error::AlreadyRevealed);
         }
 
         let mut buf = Bytes::new(&env);
-        buf.append(&entrant.to_xdr(&env));
+        buf.append(&entrant.clone().to_xdr(&env));
         let nonce_bytes: Bytes = nonce.clone().into();
         buf.append(&nonce_bytes);
         let computed: BytesN<32> = env.crypto().sha256(&buf).into();
         if computed != commitment {
-            panic!("nonce does not match commitment");
+            panic_with_error!(&env, Error::NonceDoesNotMatchCommitment);
         }
 
         env.storage().instance().set(&revealed_key, &nonce);
@@ -208,12 +323,12 @@ impl LotteryContract {
             .get(&DataKey::RevealDeadline)
             .unwrap();
         if now < reveal_deadline {
-            panic!("reveal phase has not ended");
+            panic_with_error!(&env, Error::RevealPhaseHasNotEnded);
         }
 
         let drawn: bool = env.storage().instance().get(&DataKey::Drawn).unwrap();
         if drawn {
-            panic!("winner already drawn");
+            panic_with_error!(&env, Error::WinnerAlreadyDrawn);
         }
 
         let entrants: Vec<Address> = env.storage().instance().get(&DataKey::Entrants).unwrap();
@@ -232,7 +347,7 @@ impl LotteryContract {
         }
 
         if revealed_entrants.is_empty() {
-            panic!("no valid reveals");
+            panic_with_error!(&env, Error::NoValidReveals);
         }
 
         let mut index_bytes = [0_u8; 8];
@@ -255,7 +370,7 @@ impl LotteryContract {
         env.storage()
             .instance()
             .get(&DataKey::Winner)
-            .unwrap_or_else(|| panic!("winner not drawn yet"))
+            .unwrap_or_else(|| panic_with_error!(&env, Error::WinnerNotDrawnYet))
     }
 }
 

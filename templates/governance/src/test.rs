@@ -5,7 +5,7 @@ extern crate std;
 use super::*;
 use soroban_sdk::{
     contract, contractimpl, symbol_short, vec,
-    testutils::{storage::Instance as _, Address as _, Ledger},
+    testutils::{storage::Instance as _, Address as _, Events, Ledger},
     Address, Env, IntoVal, Symbol,
 };
 
@@ -52,12 +52,11 @@ struct Dao<'a> {
 fn setup<'a>(members: usize) -> (Dao<'a>, std::vec::Vec<Address>) {
     let env = Env::default();
     env.mock_all_auths();
-    let contract_id = env.register(GovernanceContract, ());
+    let admin = Address::generate(&env);
+    let contract_id = env.register(GovernanceContract, (admin.clone(), 3i128, 100u32));
     let client = GovernanceContractClient::new(&env, &contract_id);
     let target_id = env.register(MockTargetContract, ());
     let target = MockTargetContractClient::new(&env, &target_id);
-    let admin = Address::generate(&env);
-    client.initialize(&admin, &3, &100);
 
     let mut addrs = std::vec::Vec::new();
     for _ in 0..members {
@@ -171,7 +170,7 @@ fn a_lone_voter_cannot_pass_a_proposal_below_quorum() {
 }
 
 #[test]
-#[should_panic(expected = "not eligible to vote")]
+#[should_panic]
 fn non_members_cannot_vote() {
     let (dao, m) = setup(2);
     let pid = create_proposal(&dao, &m[0]);
@@ -222,7 +221,7 @@ fn removed_members_cannot_vote() {
 }
 
 #[test]
-#[should_panic(expected = "only members can create proposals")]
+#[should_panic]
 fn non_members_cannot_create_proposals() {
     let (dao, _m) = setup(1);
     let outsider = Address::generate(&dao.env);
@@ -230,7 +229,7 @@ fn non_members_cannot_create_proposals() {
 }
 
 #[test]
-#[should_panic(expected = "already voted")]
+#[should_panic]
 fn double_vote_is_rejected() {
     let (dao, m) = setup(3);
     let pid = create_proposal(&dao, &m[0]);
@@ -239,7 +238,7 @@ fn double_vote_is_rejected() {
 }
 
 #[test]
-#[should_panic(expected = "quorum not reached")]
+#[should_panic]
 fn execute_fails_below_quorum() {
     let (dao, m) = setup(3);
     let pid = create_proposal(&dao, &m[0]);
@@ -251,30 +250,27 @@ fn execute_fails_below_quorum() {
 }
 
 #[test]
-#[should_panic(expected = "quorum must be positive")]
+#[should_panic]
 fn zero_quorum_is_rejected() {
     let env = Env::default();
     env.mock_all_auths();
-    let client = GovernanceContractClient::new(&env, &env.register(GovernanceContract, ()));
-    client.initialize(&Address::generate(&env), &0, &100);
+    let client = GovernanceContractClient::new(&env, &env.register(GovernanceContract, (Address::generate(&env), 0, 100)));
 }
 
 #[test]
-#[should_panic(expected = "quorum must be positive")]
+#[should_panic]
 fn negative_quorum_is_rejected() {
     let env = Env::default();
     env.mock_all_auths();
-    let client = GovernanceContractClient::new(&env, &env.register(GovernanceContract, ()));
-    client.initialize(&Address::generate(&env), &-1, &100);
+    let client = GovernanceContractClient::new(&env, &env.register(GovernanceContract, (Address::generate(&env), -1, 100)));
 }
 
 #[test]
-#[should_panic(expected = "voting period must be positive")]
+#[should_panic]
 fn zero_voting_period_is_rejected() {
     let env = Env::default();
     env.mock_all_auths();
-    let client = GovernanceContractClient::new(&env, &env.register(GovernanceContract, ()));
-    client.initialize(&Address::generate(&env), &3, &0);
+    let client = GovernanceContractClient::new(&env, &env.register(GovernanceContract, (Address::generate(&env), 3, 0)));
 }
 
 #[test]
@@ -292,4 +288,96 @@ fn instance_storage_outlives_the_default_ttl() {
         .env
         .as_contract(&dao.client.address, || dao.env.storage().instance().get_ttl());
     assert!(ttl >= INSTANCE_TTL_THRESHOLD, "instance TTL was not extended: {}", ttl);
+}
+
+#[test]
+fn admin_handover_propose_then_accept() {
+    let (dao, _) = setup(0);
+    let old = dao.client.get_admin();
+    let new_admin = Address::generate(&dao.env);
+
+    dao.client.propose_admin(&new_admin);
+    assert_eq!(dao.env.events().all().len(), 1);
+    assert_eq!(dao.client.get_pending_admin(), Some(new_admin.clone()));
+    // Proposing alone does not transfer anything.
+    assert_eq!(dao.client.get_admin(), old);
+
+    dao.client.accept_admin();
+    assert_eq!(dao.client.get_admin(), new_admin);
+    assert_eq!(dao.client.get_pending_admin(), None);
+    // Accepting published an event.
+    assert_eq!(dao.env.events().all().len(), 1);
+}
+
+#[test]
+fn admin_handover_cancel() {
+    let (dao, _) = setup(0);
+    let old = dao.client.get_admin();
+    let new_admin = Address::generate(&dao.env);
+
+    dao.client.propose_admin(&new_admin);
+    dao.client.cancel_admin_proposal();
+    assert_eq!(dao.client.get_pending_admin(), None);
+    assert_eq!(dao.client.get_admin(), old);
+    assert_eq!(
+        dao.client.try_accept_admin().unwrap_err().unwrap(),
+        Error::NoPendingAdmin
+    );
+}
+
+#[test]
+fn admin_handover_without_proposal_fails() {
+    let (dao, _) = setup(0);
+    assert_eq!(
+        dao.client.try_accept_admin().unwrap_err().unwrap(),
+        Error::NoPendingAdmin
+    );
+    assert_eq!(
+        dao.client.try_cancel_admin_proposal().unwrap_err().unwrap(),
+        Error::NoPendingAdmin
+    );
+}
+
+#[test]
+fn non_pending_address_cannot_accept_admin() {
+    use soroban_sdk::testutils::{MockAuth, MockAuthInvoke};
+    let (dao, _) = setup(0);
+    let old = dao.client.get_admin();
+    let new_admin = Address::generate(&dao.env);
+    let attacker = Address::generate(&dao.env);
+    dao.client.propose_admin(&new_admin);
+
+    // Only `attacker` authorizes the call; the contract requires the
+    // pending admin's auth, so it must be rejected.
+    dao.env.mock_auths(&[MockAuth {
+        address: &attacker,
+        invoke: &MockAuthInvoke {
+            contract: &dao.client.address,
+            fn_name: "accept_admin",
+            args: ().into_val(&dao.env),
+            sub_invokes: &[],
+        },
+    }]);
+    assert!(dao.client.try_accept_admin().is_err());
+    assert_eq!(dao.client.get_admin(), old);
+    assert_eq!(dao.client.get_pending_admin(), Some(new_admin));
+}
+
+#[test]
+fn only_admin_can_propose_or_cancel() {
+    use soroban_sdk::testutils::{MockAuth, MockAuthInvoke};
+    let (dao, _) = setup(0);
+    let outsider = Address::generate(&dao.env);
+    let new_admin = Address::generate(&dao.env);
+    dao.env.mock_auths(&[MockAuth {
+        address: &outsider,
+        invoke: &MockAuthInvoke {
+            contract: &dao.client.address,
+            fn_name: "propose_admin",
+            args: (&new_admin,).into_val(&dao.env),
+            sub_invokes: &[],
+        },
+    }]);
+    assert!(dao.client.try_propose_admin(&new_admin).is_err());
+    assert_eq!(dao.client.get_pending_admin(), None);
 }

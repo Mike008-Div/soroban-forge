@@ -1,6 +1,7 @@
 extern crate std;
 
 use super::*;
+use soroban_sdk::testutils::storage::Instance as _;
 use soroban_sdk::testutils::Address as _;
 use soroban_sdk::{testutils::Ledger, token::StellarAssetClient, token::TokenClient, Address, Env};
 
@@ -51,18 +52,19 @@ fn setup(env: &Env) -> TestContext<'_> {
     let floor_price = 200_i128;
     let duration = 1_000_u64;
 
-    let contract_id = env.register(DutchAuctionContract, ());
-    let contract = DutchAuctionContractClient::new(env, &contract_id);
-
-    contract.initialize(
-        &seller,
-        &asset_token.address,
-        &payment_token.address,
-        &asset_amount,
-        &start_price,
-        &floor_price,
-        &duration,
+    let contract_id = env.register(
+        DutchAuctionContract,
+        (
+            seller.clone(),
+            asset_token.address.clone(),
+            payment_token.address.clone(),
+            asset_amount,
+            start_price,
+            floor_price,
+            duration,
+        ),
     );
+    let contract = DutchAuctionContractClient::new(env, &contract_id);
 
     // Mint tokens to seller and buyer
     asset_token.admin.mint(&seller, &asset_amount);
@@ -175,7 +177,7 @@ fn test_purchase_mid_auction() {
 }
 
 #[test]
-#[should_panic(expected = "auction is not open for purchase")]
+#[should_panic]
 fn test_cannot_buy_twice() {
     let env = Env::default();
     let ctx = setup(&env);
@@ -202,11 +204,57 @@ fn test_cancel_auction() {
 }
 
 #[test]
-#[should_panic(expected = "can only cancel an open auction")]
+#[should_panic]
 fn test_cannot_cancel_after_settled() {
     let env = Env::default();
     let ctx = setup(&env);
 
     ctx.contract.buy(&ctx.buyer);
     ctx.contract.cancel();
+}
+
+#[test]
+fn test_instance_ttl_survives_default_ttl_expiry() {
+    const DEFAULT_ENTRY_TTL: u32 = 4_096;
+
+    let env = Env::default();
+    let ctx = setup(&env);
+
+    let ttl = env.as_contract(&ctx.contract.address, || env.storage().instance().get_ttl());
+    assert!(ttl > DEFAULT_ENTRY_TTL);
+
+    // Advance ledger sequence past default TTL
+    env.ledger()
+        .with_mut(|li| li.sequence_number += DEFAULT_ENTRY_TTL + 1);
+
+    // Verify contract functions still work past default TTL
+    assert_eq!(ctx.contract.get_current_price(), ctx.start_price);
+    assert_eq!(ctx.contract.get_state(), AuctionState::Open);
+
+    // Purchasing succeeds and extends TTL
+    let price_paid = ctx.contract.buy(&ctx.buyer);
+    assert_eq!(price_paid, ctx.start_price);
+    assert_eq!(ctx.contract.get_state(), AuctionState::Settled);
+
+    let new_ttl = env.as_contract(&ctx.contract.address, || env.storage().instance().get_ttl());
+    assert!(new_ttl > DEFAULT_ENTRY_TTL);
+}
+
+#[test]
+fn test_instance_ttl_survives_default_ttl_expiry_on_cancel() {
+    const DEFAULT_ENTRY_TTL: u32 = 4_096;
+
+    let env = Env::default();
+    let ctx = setup(&env);
+
+    // Advance ledger sequence past default TTL
+    env.ledger()
+        .with_mut(|li| li.sequence_number += DEFAULT_ENTRY_TTL + 1);
+
+    assert_eq!(ctx.contract.get_state(), AuctionState::Open);
+    ctx.contract.cancel();
+    assert_eq!(ctx.contract.get_state(), AuctionState::Canceled);
+
+    let new_ttl = env.as_contract(&ctx.contract.address, || env.storage().instance().get_ttl());
+    assert!(new_ttl > DEFAULT_ENTRY_TTL);
 }

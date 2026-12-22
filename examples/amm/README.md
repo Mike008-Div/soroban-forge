@@ -17,6 +17,17 @@ implementing the standard Soroban token interface (e.g. Stellar Asset
 Contracts). The 0.3% swap fee stays in the pool, so the constant product `k`
 grows as the pool is traded.
 
+## Events
+
+Each event is a `#[contractevent]` struct, so the schema appears in the
+contract spec.
+
+| Event | Topics | Data |
+| --- | --- | --- |
+| `Deposit` | `"deposit"`, `to` | `[amount_a, amount_b, shares]` |
+| `Swap` | `"swap"`, `to` | `[buy_a, in_amount, out_amount]` |
+| `Withdraw` | `"withdraw"`, `to` | `[shares, amount_a, amount_b]` |
+
 ## Develop
 
 ```sh
@@ -39,3 +50,7 @@ stellar contract deploy \
 
 Once deployed, add liquidity with `deposit`, trade with `swap`, and remove
 liquidity with `withdraw`.
+
+## Security
+
+This template is a starting point, not audited code. See [security-considerations.md](https://github.com/soroban-forge-labs/soroban-forge/blob/main/docs/security-considerations.md) for what it does and does not protect against.

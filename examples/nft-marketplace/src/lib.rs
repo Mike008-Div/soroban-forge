@@ -14,8 +14,8 @@
 #![no_std]
 
 use soroban_sdk::{
-    contract, contractclient, contracterror, contractimpl, contracttype, panic_with_error,
-    symbol_short, token, Address, Env,
+    contract, contractclient, contracterror, contractevent, contractimpl, contracttype, panic_with_error,
+    token, Address, Env,
 };
 
 /// Maximum protocol fee in basis points (1000 = 10%).
@@ -53,6 +53,57 @@ pub enum Error {
     ListingNotFound = 3,
     InvalidPrice = 4,
     InvalidFee = 5,
+    NoPendingAdmin = 6,
+}
+
+/// Emitted when the admin proposes a successor.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdminProposed {
+    #[topic]
+    pub admin: Address,
+    pub new_admin: Address,
+}
+
+/// Emitted when the pending admin accepts and becomes admin.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdminAccepted {
+    #[topic]
+    pub old_admin: Address,
+    pub new_admin: Address,
+}
+
+/// Emitted when an NFT is listed. Topics: ("list", seller); data: [nft_contract, token_id, price].
+#[contractevent(topics = ["list"], data_format = "vec")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Listed {
+    #[topic]
+    pub seller: Address,
+    pub nft_contract: Address,
+    pub token_id: u32,
+    pub price: i128,
+}
+
+/// Emitted when a listing is bought. Topics: ("buy", buyer); data: [nft_contract, token_id, price].
+#[contractevent(topics = ["buy"], data_format = "vec")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Bought {
+    #[topic]
+    pub buyer: Address,
+    pub nft_contract: Address,
+    pub token_id: u32,
+    pub price: i128,
+}
+
+/// Emitted when a seller cancels. Topics: ("cancel", seller); data: [nft_contract, token_id].
+#[contractevent(topics = ["cancel"], data_format = "vec")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ListingCancelled {
+    #[topic]
+    pub seller: Address,
+    pub nft_contract: Address,
+    pub token_id: u32,
 }
 
 #[contracttype]
@@ -72,6 +123,7 @@ pub struct Listing {
 #[derive(Clone)]
 pub enum DataKey {
     Admin,
+    PendingAdmin,
     Treasury,
     FeeBps,
     Listing(Address, u32),
@@ -125,13 +177,40 @@ impl NftMarketplaceContract {
         env.storage().instance().get(&DataKey::FeeBps).unwrap()
     }
 
-    /// Update the marketplace admin address.
+    /// Return the pending admin, if a handover has been proposed.
+    pub fn pending_admin(env: Env) -> Option<Address> {
+        env.storage().instance().get(&DataKey::PendingAdmin)
+    }
+
+    /// Step one of an admin handover: the current admin nominates `new_admin`.
     /// Requires current admin authorization.
-    pub fn set_admin(env: Env, new_admin: Address) {
+    pub fn propose_admin(env: Env, new_admin: Address) {
         let admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
         admin.require_auth();
         extend_instance_ttl(&env);
-        env.storage().instance().set(&DataKey::Admin, &new_admin);
+        env.storage()
+            .instance()
+            .set(&DataKey::PendingAdmin, &new_admin);
+        AdminProposed { admin, new_admin }.publish(&env);
+    }
+
+    /// Step two: the pending admin accepts and becomes the admin.
+    pub fn accept_admin(env: Env) {
+        let pending: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingAdmin)
+            .unwrap_or_else(|| panic_with_error!(&env, Error::NoPendingAdmin));
+        pending.require_auth();
+        extend_instance_ttl(&env);
+        let old_admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
+        env.storage().instance().set(&DataKey::Admin, &pending);
+        env.storage().instance().remove(&DataKey::PendingAdmin);
+        AdminAccepted {
+            old_admin,
+            new_admin: pending,
+        }
+        .publish(&env);
     }
 
     /// Update the treasury address.
@@ -202,10 +281,13 @@ impl NftMarketplaceContract {
         env.storage().persistent().set(&key, &listing);
         extend_persistent_ttl(&env, &key);
 
-        env.events().publish(
-            (symbol_short!("list"), seller),
-            (nft_contract, token_id, price),
-        );
+        Listed {
+            seller,
+            nft_contract,
+            token_id,
+            price,
+        }
+        .publish(&env);
     }
 
     /// Buy a listed NFT.
@@ -243,10 +325,13 @@ impl NftMarketplaceContract {
         nft_client.transfer(&env.current_contract_address(), &buyer, &token_id);
         env.storage().persistent().remove(&key);
 
-        env.events().publish(
-            (symbol_short!("buy"), buyer),
-            (nft_contract, token_id, listing.price),
-        );
+        Bought {
+            buyer,
+            nft_contract,
+            token_id,
+            price: listing.price,
+        }
+        .publish(&env);
     }
 
     /// Cancel an active listing and return the escrowed NFT to `seller`.
@@ -271,8 +356,12 @@ impl NftMarketplaceContract {
 
         env.storage().persistent().remove(&key);
 
-        env.events()
-            .publish((symbol_short!("cancel"), seller), (nft_contract, token_id));
+        ListingCancelled {
+            seller,
+            nft_contract,
+            token_id,
+        }
+        .publish(&env);
     }
 
     /// Get details of an active listing, or `None` if not listed.

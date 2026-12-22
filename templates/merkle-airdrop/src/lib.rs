@@ -21,8 +21,25 @@
 #![no_std]
 
 use soroban_sdk::{
-    contract, contractimpl, contracttype, token, xdr::ToXdr, Address, Bytes, BytesN, Env, Vec,
+    contract, contracterror, contractimpl, contracttype, panic_with_error, symbol_short, token, xdr::ToXdr, Address, Bytes, BytesN, Env, Vec,
 };
+
+#[contracterror]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub enum Error {
+    AlreadyInitialized = 1,
+    AmountMustBePositive = 2,
+    ClaimWindowHasClosed = 3,
+    AlreadyClaimed = 4,
+    InvalidProof = 5,
+    ClaimWindowIsStillOpen = 6,
+    NothingToSweep = 7,
+    /// `accept_admin` or `cancel_admin_proposal` was called with no admin
+    /// handover in progress.
+    NoPendingAdmin = 8,
+}
+
 
 /// Claim markers are persistent (they must outlive the instance), so they are
 /// bumped past the archival threshold as they are written.
@@ -43,6 +60,8 @@ fn extend_instance(env: &Env) {
 #[contracttype]
 pub enum DataKey {
     Admin,
+    /// Admin proposed by `propose_admin`, not yet confirmed by `accept_admin`.
+    PendingAdmin,
     Token,
     Root,
     /// Optional claim deadline timestamp; when set, claims close and `sweep`
@@ -69,7 +88,7 @@ impl MerkleAirdropContract {
     /// `sweep` the funded balance or `set_root` to approve their own claims.
     pub fn initialize(env: Env, admin: Address, token: Address, root: BytesN<32>) {
         if env.storage().instance().has(&DataKey::Admin) {
-            panic!("already initialized");
+            panic_with_error!(&env, Error::AlreadyInitialized);
         }
         admin.require_auth();
         env.storage().instance().set(&DataKey::Admin, &admin);
@@ -92,7 +111,7 @@ impl MerkleAirdropContract {
         admin.require_auth();
         extend_instance(&env);
         if amount <= 0 {
-            panic!("amount must be positive");
+            panic_with_error!(&env, Error::AmountMustBePositive);
         }
         let token: Address = env.storage().instance().get(&DataKey::Token).unwrap();
         let airdrop = env.current_contract_address();
@@ -104,6 +123,62 @@ impl MerkleAirdropContract {
         Self::admin(env.clone()).require_auth();
         extend_instance(&env);
         env.storage().instance().set(&DataKey::Root, &root);
+    }
+
+    /// Start an admin handover by naming `new_admin` (current admin only).
+    ///
+    /// The admin does not change until `new_admin` calls `accept_admin`, so a
+    /// typo cannot lock the contract. Proposing again replaces the pending
+    /// address. Publishes `adm_prop` with `(current_admin, new_admin)`.
+    pub fn propose_admin(env: Env, new_admin: Address) {
+        let admin = Self::admin(env.clone());
+        admin.require_auth();
+        env.storage()
+            .instance()
+            .set(&DataKey::PendingAdmin, &new_admin);
+        env.events()
+            .publish((symbol_short!("adm_prop"), admin), new_admin);
+    }
+
+    /// Finish the handover: the pending admin takes over (pending admin only).
+    ///
+    /// Fails with `NoPendingAdmin` when nothing was proposed. Only the
+    /// proposed address can authorize this call. Publishes `adm_acc` with
+    /// `(old_admin, new_admin)`.
+    pub fn accept_admin(env: Env) {
+        let pending: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingAdmin)
+            .unwrap_or_else(|| panic_with_error!(&env, Error::NoPendingAdmin));
+        pending.require_auth();
+        let old_admin = Self::admin(env.clone());
+        env.storage().instance().set(&DataKey::Admin, &pending);
+        env.storage().instance().remove(&DataKey::PendingAdmin);
+        env.events()
+            .publish((symbol_short!("adm_acc"), old_admin), pending);
+    }
+
+    /// Withdraw a pending proposal (current admin only).
+    ///
+    /// Fails with `NoPendingAdmin` when nothing is pending. Publishes
+    /// `adm_canc` with the address that was proposed.
+    pub fn cancel_admin_proposal(env: Env) {
+        let admin = Self::admin(env.clone());
+        admin.require_auth();
+        let pending: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingAdmin)
+            .unwrap_or_else(|| panic_with_error!(&env, Error::NoPendingAdmin));
+        env.storage().instance().remove(&DataKey::PendingAdmin);
+        env.events()
+            .publish((symbol_short!("adm_canc"), admin), pending);
+    }
+
+    /// The address proposed as the next admin, if a handover is in progress.
+    pub fn pending_admin(env: Env) -> Option<Address> {
+        env.storage().instance().get(&DataKey::PendingAdmin)
     }
 
     /// The merkle root currently accepted by `claim`.
@@ -161,17 +236,17 @@ impl MerkleAirdropContract {
         extend_instance(&env);
         if let Some(deadline) = env.storage().instance().get::<_, u64>(&DataKey::Deadline) {
             if env.ledger().timestamp() >= deadline {
-                panic!("claim window has closed");
+                panic_with_error!(&env, Error::ClaimWindowHasClosed);
             }
         }
         if amount <= 0 {
-            panic!("amount must be positive");
+            panic_with_error!(&env, Error::AmountMustBePositive);
         }
         if Self::has_claimed(env.clone(), claimant.clone()) {
-            panic!("already claimed");
+            panic_with_error!(&env, Error::AlreadyClaimed);
         }
         if !Self::verify(env.clone(), claimant.clone(), amount, proof) {
-            panic!("invalid proof");
+            panic_with_error!(&env, Error::InvalidProof);
         }
 
         // Mark before transferring so a re-entrant token can't double-pay.
@@ -200,7 +275,7 @@ impl MerkleAirdropContract {
 
         if let Some(deadline) = env.storage().instance().get::<_, u64>(&DataKey::Deadline) {
             if env.ledger().timestamp() < deadline {
-                panic!("claim window is still open");
+                panic_with_error!(&env, Error::ClaimWindowIsStillOpen);
             }
         }
 
@@ -208,7 +283,7 @@ impl MerkleAirdropContract {
         let client = token::Client::new(&env, &token);
         let balance = client.balance(&env.current_contract_address());
         if balance <= 0 {
-            panic!("nothing to sweep");
+            panic_with_error!(&env, Error::NothingToSweep);
         }
         client.transfer(&env.current_contract_address(), &admin, &balance);
         balance

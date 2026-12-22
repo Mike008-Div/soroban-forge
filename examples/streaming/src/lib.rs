@@ -13,7 +13,33 @@
 
 #![no_std]
 
-use soroban_sdk::{contract, contractimpl, contracttype, symbol_short, token, Address, Env};
+use soroban_sdk::{
+    contract, contracterror, contractimpl, contracttype, panic_with_error, symbol_short, token, Address, Env,
+};
+
+#[contracterror]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub enum Error {
+    AlreadyInitialized = 1,
+    TotalAmountMustBePositive = 2,
+    DurationMustBePositive = 3,
+    AlreadyFunded = 4,
+    AlreadyCancelled = 5,
+    NothingToClaim = 6,
+}
+
+const LEDGERS_PER_DAY: u32 = 17_280;
+/// Renew the instance (stream schedule and claimed amount) once fewer than this many ledgers remain.
+pub const INSTANCE_TTL_THRESHOLD: u32 = 30 * LEDGERS_PER_DAY;
+/// Renew the instance to this many ledgers.
+pub const INSTANCE_TTL_EXTEND_TO: u32 = 60 * LEDGERS_PER_DAY;
+
+fn extend_instance_ttl(env: &Env) {
+    env.storage()
+        .instance()
+        .extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_EXTEND_TO);
+}
 
 #[contracttype]
 pub enum DataKey {
@@ -53,15 +79,15 @@ impl StreamingContract {
         // the recipient, schedule and amount and reset `Claimed`, redirecting
         // tokens the original sender already funded.
         if env.storage().instance().has(&DataKey::Sender) {
-            panic!("already initialized");
+            panic_with_error!(&env, Error::AlreadyInitialized);
         }
         sender.require_auth();
 
         if total_amount <= 0 {
-            panic!("total amount must be positive");
+            panic_with_error!(&env, Error::TotalAmountMustBePositive);
         }
         if duration_seconds == 0 {
-            panic!("duration must be positive");
+            panic_with_error!(&env, Error::DurationMustBePositive);
         }
 
         let now = env.ledger().timestamp();
@@ -81,6 +107,7 @@ impl StreamingContract {
         env.storage().instance().set(&DataKey::Claimed, &0_i128);
         env.storage().instance().set(&DataKey::Funded, &false);
         env.storage().instance().set(&DataKey::Cancelled, &false);
+        extend_instance_ttl(&env);
     }
 
     /// Deposit the full stream amount into this contract.
@@ -96,9 +123,10 @@ impl StreamingContract {
             .get::<_, bool>(&DataKey::Funded)
             .unwrap_or(false)
         {
-            panic!("already funded");
+            panic_with_error!(&env, Error::AlreadyFunded);
         }
         env.storage().instance().set(&DataKey::Funded, &true);
+        extend_instance_ttl(&env);
 
         let token: Address = env.storage().instance().get(&DataKey::Token).unwrap();
         let total_amount: i128 = env.storage().instance().get(&DataKey::TotalAmount).unwrap();
@@ -122,7 +150,7 @@ impl StreamingContract {
             .get::<_, bool>(&DataKey::Cancelled)
             .unwrap_or(false)
         {
-            panic!("already cancelled");
+            panic_with_error!(&env, Error::AlreadyCancelled);
         }
 
         let streamed = Self::get_streamed_amount(env.clone());
@@ -139,6 +167,7 @@ impl StreamingContract {
         env.storage()
             .instance()
             .set(&DataKey::End, &env.ledger().timestamp());
+        extend_instance_ttl(&env);
 
         if env
             .storage()
@@ -214,13 +243,14 @@ impl StreamingContract {
 
         let claimable = Self::get_claimable_amount(env.clone());
         if claimable <= 0 {
-            panic!("nothing to claim");
+            panic_with_error!(&env, Error::NothingToClaim);
         }
 
         let claimed: i128 = env.storage().instance().get(&DataKey::Claimed).unwrap();
         env.storage()
             .instance()
             .set(&DataKey::Claimed, &(claimed + claimable));
+        extend_instance_ttl(&env);
 
         let token: Address = env.storage().instance().get(&DataKey::Token).unwrap();
         let client = token::Client::new(&env, &token);
